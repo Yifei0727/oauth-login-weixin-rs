@@ -1,0 +1,11 @@
+/target
+.DS_Store
+*.log
+.idea/
+.vscode/
+
+# 本地配置与机密，切勿提交
+/application.yml
+/config/
+/secrets/
+.env

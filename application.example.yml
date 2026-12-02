@@ -1,0 +1,33 @@
+# 配置模板：复制为 config/application.yml 后修改（该文件已被 .gitignore 忽略）。
+# 机密字段建议通过环境变量或 *_FILE（Docker secrets）注入，不要写在文件里：
+#   WEIXIN_APPID / WEIXIN_SECRET[_FILE] / WEIXIN_TOKEN[_FILE] / REDIS_PASSWORD[_FILE]
+
+spring:
+  redis:
+    host: redis
+    port: 6379
+    timeout: 3000
+
+server:
+  address: 0.0.0.0
+  port: 8080
+
+web:
+  security:
+    # 本服务对外访问地址，需与微信公众号后台配置的网页授权域名一致
+    hostname: https://auth.example.com
+  # 接入方列表（引入管理服务后改由数据库维护，此处仅用于首次导入）
+  clients:
+    - name: 示例业务系统
+      description: 示例业务系统，通过统一微信认证获取用户身份标识以完成登录
+      secretId: ak_replace_with_random_id
+      secretKey: sk_replace_with_random_key_at_least_32_chars
+
+weixin:
+  appid: ""
+  secret: ""
+  token: ""
+  qr-expire-seconds: 300
+  qr-confirm-min-seconds: 120
+  qr-completed-keep-seconds: 300
+  qr-login-reply: 登录成功，请返回网页继续操作
