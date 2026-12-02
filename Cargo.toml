@@ -40,7 +40,7 @@ serde_norway = "0.9"
 serde_urlencoded = "0.7"
 sha1 = "0.10"
 sha2 = "0.10"
-sqlx = { version = "0.7.4", default-features = false, features = ["runtime-tokio-rustls", "postgres", "chrono", "uuid", "json", "migrate"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "chrono", "uuid", "json", "migrate"] }
 subtle = "2.6"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "signal", "sync", "time"] }
 tracing = "0.1"
