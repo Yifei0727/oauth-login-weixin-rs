@@ -74,7 +74,8 @@ services:
     ports:
       - "127.0.0.1:${ADMIN_PORT:-9090}:9090"
     networks:
-      - backend   # 仅内网，不访问公网
+      - backend
+      - admin_ingress   # 仅用于宿主机 127.0.0.1 端口映射，关闭 IP 伪装阻止主动出公网
     depends_on:
       postgres:
         condition: service_healthy
@@ -136,6 +137,10 @@ services:
 networks:
   backend:
     internal: true
+  admin_ingress:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
   egress: {}
 
 volumes:
