@@ -70,14 +70,19 @@ pub fn verify_csrf_header(expected: &str, headers: &HeaderMap) -> bool {
     bool::from(e.ct_eq(a))
 }
 
+pub const REAL_IP_HEADER: &str = "x-wx-auth-real-ip";
+
 pub fn extract_actor_ip(headers: &HeaderMap, peer: Option<&str>) -> String {
-    headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.replace(['\r', '\n'], "_"))
-        .unwrap_or_else(|| peer.unwrap_or("unknown").to_string())
+    let mut vals = headers.get_all(REAL_IP_HEADER).iter();
+    if let (Some(first), None) = (vals.next(), vals.next()) {
+        if let Ok(s) = first.to_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.replace(['\r', '\n'], "_");
+            }
+        }
+    }
+    peer.unwrap_or("unknown").replace(['\r', '\n'], "_")
 }
 
 pub struct LoginRateLimiter {
@@ -166,5 +171,19 @@ mod tests {
         limiter.reset_user("127.0.0.1", "admin");
         // IP key still blocks
         assert!(limiter.check_blocked("127.0.0.1", "other").is_some());
+    }
+
+    #[test]
+    fn test_extract_actor_ip_uses_x_wx_auth_real_ip_only() {
+        let mut h = HeaderMap::new();
+        h.insert("x-real-ip", "5.6.7.8".parse().unwrap());
+        h.insert("x-forwarded-for", "9.9.9.9".parse().unwrap());
+        assert_eq!(extract_actor_ip(&h, Some("127.0.0.1")), "127.0.0.1");
+
+        h.insert("x-wx-auth-real-ip", "10.88.8.2".parse().unwrap());
+        assert_eq!(extract_actor_ip(&h, Some("127.0.0.1")), "10.88.8.2");
+
+        h.append("x-wx-auth-real-ip", "1.2.3.4".parse().unwrap());
+        assert_eq!(extract_actor_ip(&h, Some("127.0.0.1")), "127.0.0.1");
     }
 }

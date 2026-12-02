@@ -79,10 +79,22 @@ docker compose up -d
 ```
 
 启动完成后：
-1. 若从公网管理或运维机器管理，请通过 SSH 隧道转发 `9090` 端口：`ssh -L 9090:127.0.0.1:9090 <server>`。
-2. 浏览器访问 `http://127.0.0.1:9090`，使用 `admin` 和初始密码登录。
-3. 在 **公众号配置（系统配置）** 填写对外域名、AppID 与 AppSecret；在 **业务配置（接入管理）** 新增业务接入方并获取一次性 `secretKey`。
-4. 通过反向代理（如 Nginx）终止 HTTPS 并转发公网流量到 `127.0.0.1:8080`（仅转发 `/api/request/*` 和 `/weixin/*`）。
+1. 若从公网管理或运维机器管理，请通过 SSH 隧道转发 `9090` 端口：`ssh -L 9090:127.0.0.1:9090 <server>`，或将 `127.0.0.1:9090` 仅映射到内网网关 Nginx（切勿暴露到公网）。
+2. 浏览器访问管理台，使用 `admin` 和初始密码登录。
+3. 在 **公众号配置（系统配置）** 填写对外域名（若挂载在子路径下请填完整前缀，例如 `https://auth.example.com/wx/gzh/auth`）、AppID 与 AppSecret；在 **业务配置（接入管理）** 新增业务接入方并获取一次性 `secretKey`。
+4. 通过反向代理（如 Nginx）终止 HTTPS 并转发到 `127.0.0.1:8080`，强制由 Nginx 通过 `X-Wx-Auth-Real-IP` 覆盖客户端真实 IP（服务会忽略客户端伪造的 `X-Real-IP` / `X-Forwarded-For` 以及重复头）：
+
+```nginx
+location ^~ /wx/gzh/auth/ {
+    client_max_body_size 64k;
+    proxy_set_header X-Wx-Auth-Real-IP $remote_addr;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Real-IP "";
+    proxy_set_header X-Forwarded-For "";
+    proxy_pass http://127.0.0.1:8080/;
+}
+```
 
 ## 纯静态 YAML 模式（无 PostgreSQL / 无管理端）
 

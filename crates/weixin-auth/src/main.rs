@@ -82,11 +82,14 @@ async fn main() -> Result<()> {
             }
             accepted = listener.accept() => {
                 match accepted {
-                    Ok((stream, _peer)) => {
+                    Ok((stream, peer)) => {
                         let io = TokioIo::new(stream);
                         let conn_state = state.clone();
+                        let peer_ip = peer.ip().to_string();
                         tokio::spawn(async move {
-                            let svc = service_fn(move |req| handle_request(conn_state.clone(), req));
+                            let svc = service_fn(move |req| {
+                                handle_request(conn_state.clone(), req, Some(peer_ip.clone()))
+                            });
                             if let Err(err) = http1::Builder::new().serve_connection(io, svc).await {
                                 error!("HTTP connection error: {err}");
                             }

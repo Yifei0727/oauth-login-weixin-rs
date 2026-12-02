@@ -45,6 +45,7 @@ pub struct AppState {
 pub async fn handle_request(
     state: Arc<AppState>,
     req: Request<Incoming>,
+    peer_ip: Option<String>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let (parts, incoming) = req.into_parts();
     let limited = Limited::new(incoming, MAX_BODY_BYTES);
@@ -57,7 +58,15 @@ pub async fn handle_request(
             ));
         }
     };
-    Ok(handle_buffered_request(state, parts.method, &parts.uri, &parts.headers, body_bytes).await)
+    Ok(handle_buffered_request_with_peer(
+        state,
+        parts.method,
+        &parts.uri,
+        &parts.headers,
+        body_bytes,
+        peer_ip.as_deref(),
+    )
+    .await)
 }
 
 pub async fn handle_buffered_request(
@@ -66,6 +75,17 @@ pub async fn handle_buffered_request(
     uri: &Uri,
     headers: &HeaderMap,
     body: Bytes,
+) -> Response<Full<Bytes>> {
+    handle_buffered_request_with_peer(state, method, uri, headers, body, None).await
+}
+
+pub async fn handle_buffered_request_with_peer(
+    state: Arc<AppState>,
+    method: Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+    peer_ip: Option<&str>,
 ) -> Response<Full<Bytes>> {
     let raw_path = uri.path();
     let Some(path) = normalize_path(raw_path) else {
@@ -79,13 +99,9 @@ pub async fn handle_buffered_request(
         return plain_response(StatusCode::OK, "ok");
     }
 
-    let real_ip = headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(sanitize_log)
-        .unwrap_or_else(|| "null".to_string());
+    let real_ip = extract_real_ip(headers, peer_ip);
     info!(
-        "from X-Real-IP {} method {} uri {}",
+        "from real_ip {} method {} uri {}",
         real_ip,
         sanitize_log(method.as_str()),
         sanitize_log(path)
@@ -649,9 +665,16 @@ async fn handle_qr_login_jump(
     match mark_code {
         1 => {
             info!("微信扫码进入待授权确认状态 state={state_param}, appName={app_name}");
+            let confirm_action = confirm_action_path(&snap.system.hostname);
             html_response(
                 StatusCode::OK,
-                render_confirm_page(state_param, &confirm_token, app_name, app_desc),
+                render_confirm_page(
+                    state_param,
+                    &confirm_token,
+                    app_name,
+                    app_desc,
+                    &confirm_action,
+                ),
             )
         }
         2 => html_response(
@@ -902,8 +925,35 @@ fn normalize_path(raw: &str) -> Option<&str> {
     Some(clean)
 }
 
+const REAL_IP_HEADER: &str = "x-wx-auth-real-ip";
+
 fn sanitize_log(val: &str) -> String {
     val.replace(['\r', '\n'], "_")
+}
+
+fn extract_real_ip(headers: &HeaderMap, peer_ip: Option<&str>) -> String {
+    let mut vals = headers.get_all(REAL_IP_HEADER).iter();
+    if let (Some(first), None) = (vals.next(), vals.next()) {
+        if let Ok(raw) = first.to_str() {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return sanitize_log(trimmed);
+            }
+        }
+    }
+    peer_ip
+        .map(sanitize_log)
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn confirm_action_path(hostname: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(hostname.trim()) {
+        let base_path = parsed.path().trim_end_matches('/');
+        if !base_path.is_empty() {
+            return format!("{base_path}{WECHAT_LOGIN_CONFIRM_PATH}");
+        }
+    }
+    WECHAT_LOGIN_CONFIRM_PATH.to_string()
 }
 
 fn is_json_content_type(headers: &HeaderMap) -> bool {
@@ -1612,5 +1662,59 @@ mod tests {
         )
         .await;
         assert_eq!(disabled.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_subpath_confirm_action_and_real_ip_extraction() {
+        let (state, _) = test_state();
+        let demo_headers = auth_headers("ak_demo", "sk_demo_secret");
+
+        // Update hostname to include a reverse-proxy sub-path (/wx/gzh/auth)
+        let mut next = (**state.snapshot.load()).clone();
+        next.system.hostname = "https://auth.example.com/wx/gzh/auth".to_string();
+        state.snapshot.store(Arc::new(next));
+
+        let create_json = read_json(
+            handle_buffered_request(
+                state.clone(),
+                Method::POST,
+                &"/api/request/qrcode".parse().unwrap(),
+                &demo_headers,
+                Bytes::from_static(b"{}"),
+            )
+            .await,
+        )
+        .await;
+        let qr_url = create_json["data"]["qrUrl"].as_str().unwrap();
+        assert!(qr_url.contains("%2Fwx%2Fgzh%2Fauth%2Fweixin%2Flogin"));
+
+        let req_id = create_json["data"]["requestId"].as_str().unwrap();
+        let confirm_html = read_text(
+            handle_buffered_request(
+                state.clone(),
+                Method::GET,
+                &format!("/weixin/login?code=c_sub&state={req_id}")
+                    .parse()
+                    .unwrap(),
+                &HeaderMap::new(),
+                Bytes::new(),
+            )
+            .await,
+        )
+        .await;
+        assert!(confirm_html.contains(r#"action="/wx/gzh/auth/weixin/login/confirm""#));
+
+        // Verify x-wx-auth-real-ip precedence and anti-spoofing fallback
+        let mut h = HeaderMap::new();
+        h.insert("x-real-ip", "5.5.5.5".parse().unwrap());
+        h.insert("x-forwarded-for", "6.6.6.6".parse().unwrap());
+        assert_eq!(extract_real_ip(&h, Some("127.0.0.1")), "127.0.0.1");
+
+        h.insert("x-wx-auth-real-ip", "203.0.113.10".parse().unwrap());
+        assert_eq!(extract_real_ip(&h, Some("127.0.0.1")), "203.0.113.10");
+
+        // Duplicate x-wx-auth-real-ip headers fall back to peer IP
+        h.append("x-wx-auth-real-ip", "1.1.1.1".parse().unwrap());
+        assert_eq!(extract_real_ip(&h, Some("127.0.0.1")), "127.0.0.1");
     }
 }
