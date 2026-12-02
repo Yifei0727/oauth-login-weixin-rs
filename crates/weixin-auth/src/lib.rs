@@ -5,4 +5,5 @@ pub mod models;
 pub mod pages;
 pub mod redis_client;
 pub mod server;
+pub mod sync;
 pub mod weixin;

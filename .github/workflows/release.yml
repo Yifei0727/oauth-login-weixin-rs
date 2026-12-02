@@ -1,0 +1,163 @@
+name: Release & Docker Images
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-binaries:
+    name: Build Release (${{ matrix.artifact }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            artifact: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            artifact: linux-aarch64
+          - runner: macos-latest
+            artifact: macos-aarch64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release --locked --workspace
+      - name: Package release archive
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          PKG="oauth-login-weixin-${VERSION}-${{ matrix.artifact }}"
+          STAGE="dist/${PKG}"
+          mkdir -p "${STAGE}/migrations" "${STAGE}/deploy/postgres/init"
+          cp target/release/weixin-auth target/release/weixin-admin "${STAGE}/"
+          cp LICENSE README.md docker-compose.yml .env.example application.example.yml "${STAGE}/"
+          cp migrations/0001_init.sql "${STAGE}/migrations/"
+          cp deploy/postgres/init/02-roles.sh "${STAGE}/deploy/postgres/init/"
+          tar -C dist -czf "${PKG}.tar.gz" "${PKG}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
+          else
+            shasum -a 256 "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.artifact }}
+          path: |
+            *.tar.gz
+            *.tar.gz.sha256
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-binaries
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Combine checksums
+        run: cat artifacts/*.sha256 > artifacts/SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/*.tar.gz
+            artifacts/SHA256SUMS.txt
+
+  docker-build:
+    name: Docker Build (${{ matrix.service }}-${{ matrix.arch.name }})
+    runs-on: ${{ matrix.arch.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [auth, admin]
+        arch:
+          - name: amd64
+            runner: ubuntu-latest
+          - name: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compute lowercase registry owner
+        id: prep
+        run: echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        id: push
+        with:
+          context: .
+          file: deploy/${{ matrix.service }}.Dockerfile
+          outputs: type=image,name=ghcr.io/${{ steps.prep.outputs.owner }}/oauth-login-weixin-${{ matrix.service }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.service }}-${{ matrix.arch.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}-${{ matrix.arch.name }}
+      - name: Save image digest
+        run: |
+          mkdir -p digests
+          touch "digests/${{ steps.push.outputs.digest#sha256: }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.service }}-${{ matrix.arch.name }}
+          path: digests/*
+
+  docker-merge:
+    name: Push Multi-Arch Manifest (${{ matrix.service }})
+    needs: docker-build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [auth, admin]
+    steps:
+      - name: Compute lowercase registry owner
+        id: prep
+        run: echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-${{ matrix.service }}-*
+          path: digests
+          merge-multiple: true
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/${{ steps.prep.outputs.owner }}/oauth-login-weixin-${{ matrix.service }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=sha
+      - name: Create and push multi-arch manifest list
+        env:
+          IMAGE: ghcr.io/${{ steps.prep.outputs.owner }}/oauth-login-weixin-${{ matrix.service }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          TAG_ARGS=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && TAG_ARGS+=("-t" "$tag")
+          done <<< "$TAGS"
+          DIGEST_ARGS=()
+          for f in digests/*; do
+            DIGEST_ARGS+=("${IMAGE}@sha256:$(basename "$f")")
+          done
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${DIGEST_ARGS[@]}"

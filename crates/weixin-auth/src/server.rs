@@ -1,14 +1,19 @@
-use crate::config::{AppConfig, ClientConfig};
-use crate::crypto::{random_alphanumeric, sha1_hex, verify_bearer_token, verify_weixin_callback_signature};
+use crate::crypto::{
+    random_alphanumeric, sha1_hex, verify_bearer_token, verify_weixin_callback_signature,
+};
 use crate::domain::{append_state_query, compare_tld, validate_http_url};
 use crate::models::{
     CommonDto, OpenIdDto, QrCodeRequestDto, QrCodeResponseDto, QrLoginSession, QrLoginStateDto,
     QrLoginStatus, RedirectDto, WeixinAccessTokenDto, WeixinJsConfig, WeixinJsTicketDto,
 };
 use crate::pages::{html_response, render_confirm_page, render_result_page};
-use crate::redis_client::{now_secs, qr_session_to_public_state, StateStore, ALREADY_SUCCESS_MARKER};
+use crate::redis_client::{
+    now_secs, qr_session_to_public_state, StateStore, ALREADY_SUCCESS_MARKER,
+};
 use crate::weixin::{build_authorize_url, build_text_reply_xml, parse_xml_to_map, WeixinClient};
+use arc_swap::ArcSwap;
 use bytes::Bytes;
+use client_core::models::{RuntimeClient, RuntimeSnapshot};
 use http::{header, HeaderMap, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
@@ -32,7 +37,7 @@ const DEFAULT_APP_NAME: &str = "第三方应用";
 const DEFAULT_APP_DESCRIPTION: &str = "该应用请求获取您的微信身份标识以完成登录";
 
 pub struct AppState {
-    pub config: AppConfig,
+    pub snapshot: Arc<ArcSwap<RuntimeSnapshot>>,
     pub store: Arc<dyn StateStore>,
     pub weixin: Arc<dyn WeixinClient>,
 }
@@ -52,14 +57,7 @@ pub async fn handle_request(
             ));
         }
     };
-    Ok(handle_buffered_request(
-        state,
-        parts.method,
-        &parts.uri,
-        &parts.headers,
-        body_bytes,
-    )
-    .await)
+    Ok(handle_buffered_request(state, parts.method, &parts.uri, &parts.headers, body_bytes).await)
 }
 
 pub async fn handle_buffered_request(
@@ -74,6 +72,13 @@ pub async fn handle_buffered_request(
         return plain_response(StatusCode::FORBIDDEN, "Forbidden");
     };
 
+    if path == "/healthz" {
+        if method != Method::GET {
+            return plain_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
+        }
+        return plain_response(StatusCode::OK, "ok");
+    }
+
     let real_ip = headers
         .get("x-real-ip")
         .and_then(|v| v.to_str().ok())
@@ -86,6 +91,8 @@ pub async fn handle_buffered_request(
         sanitize_log(path)
     );
 
+    let snap = state.snapshot.load();
+
     match path {
         "/api/request/redirection"
         | "/api/request/openid"
@@ -95,20 +102,38 @@ pub async fn handle_buffered_request(
             if method != Method::POST {
                 return plain_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
             }
-            let auth_header = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-            let Some(client) = verify_bearer_token(&state.config.web.clients, auth_header) else {
+            let auth_header = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok());
+            let Some(client) = verify_bearer_token(&snap, auth_header) else {
                 return plain_response(StatusCode::UNAUTHORIZED, "Unauthorized");
             };
             if !is_json_content_type(headers) {
-                return plain_response(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Unsupported Media Type");
+                return plain_response(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "Unsupported Media Type",
+                );
+            }
+
+            let scope_ok = match path {
+                "/api/request/redirection" => client.has_scope("redirection"),
+                "/api/request/jsconfig" => client.has_scope("jsconfig"),
+                "/api/request/qrcode" | "/api/request/qrstatus" => client.has_scope("qrcode"),
+                "/api/request/openid" => {
+                    client.has_scope("qrcode") || client.has_scope("redirection")
+                }
+                _ => false,
+            };
+            if !scope_ok {
+                return plain_response(StatusCode::FORBIDDEN, "Forbidden");
             }
 
             match path {
-                "/api/request/redirection" => handle_redirection(&state, &body).await,
+                "/api/request/redirection" => handle_redirection(&state, &snap, &body).await,
                 "/api/request/openid" => handle_openid(&state, &body).await,
-                "/api/request/jsconfig" => handle_jsconfig(&state, &body).await,
-                "/api/request/qrcode" => handle_qrcode(&state, client, &body).await,
-                "/api/request/qrstatus" => handle_qrstatus(&state, client, &body).await,
+                "/api/request/jsconfig" => handle_jsconfig(&state, &snap, &body).await,
+                "/api/request/qrcode" => handle_qrcode(&state, &snap, &client, &body).await,
+                "/api/request/qrstatus" => handle_qrstatus(&state, &client, &body).await,
                 _ => plain_response(StatusCode::FORBIDDEN, "Forbidden"),
             }
         }
@@ -116,25 +141,36 @@ pub async fn handle_buffered_request(
             if method != Method::GET {
                 return plain_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
             }
-            handle_weixin_login(&state, uri.query().unwrap_or("")).await
+            handle_weixin_login(&state, &snap, uri.query().unwrap_or("")).await
         }
         WECHAT_LOGIN_CONFIRM_PATH => {
             if method != Method::POST {
                 return plain_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
             }
-            handle_weixin_confirm(&state, &body).await
+            handle_weixin_confirm(&state, &snap, &body).await
         }
         WECHAT_CALLBACK_PATH => {
             if method != Method::GET && method != Method::POST {
                 return plain_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
             }
-            handle_weixin_callback(&state, method, uri.query().unwrap_or(""), &body).await
+            handle_weixin_callback(&state, &snap, method, uri.query().unwrap_or(""), &body).await
         }
         _ => plain_response(StatusCode::FORBIDDEN, "Forbidden"),
     }
 }
 
-async fn handle_redirection(state: &AppState, body: &Bytes) -> Response<Full<Bytes>> {
+async fn handle_redirection(
+    state: &AppState,
+    snap: &RuntimeSnapshot,
+    body: &Bytes,
+) -> Response<Full<Bytes>> {
+    if !snap.system.is_configured() {
+        return json_response(&CommonDto::<()>::fail(
+            503,
+            "服务端尚未完成公众号配置，请先在管理后台配置公众号信息",
+        ));
+    }
+
     let dto: RedirectDto = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(_) => return json_response(&CommonDto::<()>::fail(400, "非法的 JSON 请求体")),
@@ -144,7 +180,7 @@ async fn handle_redirection(state: &AppState, body: &Bytes) -> Response<Full<Byt
     let Ok(target_parsed) = validate_http_url(target_raw) else {
         return json_response(&CommonDto::<()>::fail(400, "非法的跳转地址"));
     };
-    let Ok(host_parsed) = validate_http_url(&state.config.web.security.hostname) else {
+    let Ok(host_parsed) = validate_http_url(&snap.system.hostname) else {
         return json_response(&CommonDto::<()>::fail(500, "服务端 hostname 配置非法"));
     };
     if !compare_tld(&host_parsed, &target_parsed) {
@@ -154,9 +190,9 @@ async fn handle_redirection(state: &AppState, body: &Bytes) -> Response<Full<Byt
     let request_id = format!("{RD_PREFIX}{}", random_alphanumeric(RANDOM_46));
     let redirect_uri = format!(
         "{}{WECHAT_LOGIN_PATH}",
-        state.config.web.security.hostname.trim_end_matches('/')
+        snap.system.hostname.trim_end_matches('/')
     );
-    let authorize_url = build_authorize_url(&state.config.weixin.appid, &redirect_uri, &request_id);
+    let authorize_url = build_authorize_url(&snap.system.weixin_appid, &redirect_uri, &request_id);
 
     if let Err(e) = state.store.put_target_url(&request_id, &dto).await {
         error!("存储跳转地址失败: {e}");
@@ -192,7 +228,18 @@ async fn handle_openid(state: &AppState, body: &Bytes) -> Response<Full<Bytes>> 
     }
 }
 
-async fn handle_jsconfig(state: &AppState, body: &Bytes) -> Response<Full<Bytes>> {
+async fn handle_jsconfig(
+    state: &AppState,
+    snap: &RuntimeSnapshot,
+    body: &Bytes,
+) -> Response<Full<Bytes>> {
+    if !snap.system.is_configured() {
+        return json_response(&CommonDto::<()>::fail(
+            503,
+            "服务端尚未完成公众号配置，请先在管理后台配置公众号信息",
+        ));
+    }
+
     let dto: RedirectDto = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(_) => return json_response(&CommonDto::<()>::fail(400, "非法的 JSON 请求体")),
@@ -204,14 +251,14 @@ async fn handle_jsconfig(state: &AppState, body: &Bytes) -> Response<Full<Bytes>
     let Ok(target_parsed) = validate_http_url(url) else {
         return json_response(&CommonDto::<()>::fail(400, "非法的请求地址"));
     };
-    let Ok(host_parsed) = validate_http_url(&state.config.web.security.hostname) else {
+    let Ok(host_parsed) = validate_http_url(&snap.system.hostname) else {
         return json_response(&CommonDto::<()>::fail(500, "服务端 hostname 配置非法"));
     };
     if !compare_tld(&host_parsed, &target_parsed) {
         return json_response(&CommonDto::<()>::fail(400, "域名不在白名单"));
     }
 
-    let ticket_dto = match get_valid_js_ticket(state).await {
+    let ticket_dto = match get_valid_js_ticket(state, snap).await {
         Ok(t) => t,
         Err(e) => {
             error!("获取 jsapi_ticket 失败: {e}");
@@ -221,13 +268,12 @@ async fn handle_jsconfig(state: &AppState, body: &Bytes) -> Response<Full<Bytes>
     let ticket = ticket_dto.ticket.unwrap_or_default();
     let nonce_str = random_alphanumeric(16);
     let timestamp = now_secs().to_string();
-    let to_sign = format!(
-        "jsapi_ticket={ticket}&noncestr={nonce_str}&timestamp={timestamp}&url={url}"
-    );
+    let to_sign =
+        format!("jsapi_ticket={ticket}&noncestr={nonce_str}&timestamp={timestamp}&url={url}");
     let signature = sha1_hex(&to_sign);
 
     json_response(&CommonDto::carry(WeixinJsConfig {
-        app_id: state.config.weixin.appid.clone(),
+        app_id: snap.system.weixin_appid.clone(),
         timestamp,
         nonce_str,
         signature,
@@ -235,7 +281,10 @@ async fn handle_jsconfig(state: &AppState, body: &Bytes) -> Response<Full<Bytes>
     }))
 }
 
-async fn get_valid_server_access_token(state: &AppState) -> anyhow::Result<WeixinAccessTokenDto> {
+async fn get_valid_server_access_token(
+    state: &AppState,
+    snap: &RuntimeSnapshot,
+) -> anyhow::Result<WeixinAccessTokenDto> {
     if let Some(cached) = state.store.get_server_access_token().await? {
         let born_secs = cached._born / 1000;
         let expires_in = cached.expires_in.unwrap_or(0);
@@ -244,12 +293,18 @@ async fn get_valid_server_access_token(state: &AppState) -> anyhow::Result<Weixi
         }
         state.store.evict_server_access_token().await.ok();
     }
-    let fresh = state.weixin.get_server_access_token().await?;
+    let fresh = state
+        .weixin
+        .get_server_access_token(&snap.system.weixin_appid, &snap.system.weixin_secret)
+        .await?;
     state.store.put_server_access_token(&fresh).await?;
     Ok(fresh)
 }
 
-async fn get_valid_js_ticket(state: &AppState) -> anyhow::Result<WeixinJsTicketDto> {
+async fn get_valid_js_ticket(
+    state: &AppState,
+    snap: &RuntimeSnapshot,
+) -> anyhow::Result<WeixinJsTicketDto> {
     if let Some(cached) = state.store.get_js_ticket().await? {
         let born_secs = cached._born / 1000;
         let expires_in = cached.expires_in.unwrap_or(0);
@@ -258,7 +313,7 @@ async fn get_valid_js_ticket(state: &AppState) -> anyhow::Result<WeixinJsTicketD
         }
         state.store.evict_js_ticket().await.ok();
     }
-    let token_dto = get_valid_server_access_token(state).await?;
+    let token_dto = get_valid_server_access_token(state, snap).await?;
     let access_token = token_dto.access_token.unwrap_or_default();
     let fresh = state.weixin.get_js_ticket(&access_token).await?;
     state.store.put_js_ticket(&fresh).await?;
@@ -267,9 +322,17 @@ async fn get_valid_js_ticket(state: &AppState) -> anyhow::Result<WeixinJsTicketD
 
 async fn handle_qrcode(
     state: &AppState,
-    client: &ClientConfig,
+    snap: &RuntimeSnapshot,
+    client: &RuntimeClient,
     body: &Bytes,
 ) -> Response<Full<Bytes>> {
+    if !snap.system.is_configured() {
+        return json_response(&CommonDto::<()>::fail(
+            503,
+            "服务端尚未完成公众号配置，请先在管理后台配置公众号信息",
+        ));
+    }
+
     let dto: QrCodeRequestDto = if body.iter().all(|b| b.is_ascii_whitespace()) {
         QrCodeRequestDto::default()
     } else {
@@ -279,9 +342,7 @@ async fn handle_qrcode(
         }
     };
 
-    let expire_seconds = dto
-        .expire_seconds
-        .unwrap_or(state.config.weixin.qr_expire_seconds);
+    let expire_seconds = dto.expire_seconds.unwrap_or(snap.system.qr_expire_seconds);
     if !(MIN_EXPIRE_SECONDS..=MAX_EXPIRE_SECONDS).contains(&expire_seconds) {
         return json_response(&CommonDto::<()>::fail(
             400,
@@ -292,9 +353,9 @@ async fn handle_qrcode(
     let request_id = format!("{QR_PREFIX}{}", random_alphanumeric(RANDOM_46));
     let redirect_uri = format!(
         "{}{WECHAT_LOGIN_PATH}",
-        state.config.web.security.hostname.trim_end_matches('/')
+        snap.system.hostname.trim_end_matches('/')
     );
-    let authorize_url = build_authorize_url(&state.config.weixin.appid, &redirect_uri, &request_id);
+    let authorize_url = build_authorize_url(&snap.system.weixin_appid, &redirect_uri, &request_id);
     let app_name = resolve_app_name(client);
     let app_desc = resolve_app_description(client);
 
@@ -323,7 +384,7 @@ async fn handle_qrcode(
 
 async fn handle_qrstatus(
     state: &AppState,
-    client: &ClientConfig,
+    client: &RuntimeClient,
     body: &Bytes,
 ) -> Response<Full<Bytes>> {
     let dto: RedirectDto = if body.iter().all(|b| b.is_ascii_whitespace()) {
@@ -376,7 +437,22 @@ async fn handle_qrstatus(
     json_response(&CommonDto::carry(qr_session_to_public_state(&session)))
 }
 
-async fn handle_weixin_login(state: &AppState, query: &str) -> Response<Full<Bytes>> {
+async fn handle_weixin_login(
+    state: &AppState,
+    snap: &RuntimeSnapshot,
+    query: &str,
+) -> Response<Full<Bytes>> {
+    if !snap.system.is_configured() {
+        return html_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            render_result_page(
+                false,
+                "服务未就绪",
+                "服务端尚未完成公众号配置，请联系管理员在管理后台完成配置。",
+            ),
+        );
+    }
+
     let params = parse_query_params(query);
     let code = params.get("code").map(|s| s.trim()).unwrap_or("");
     let state_param = params.get("state").map(|s| s.trim()).unwrap_or("");
@@ -386,7 +462,7 @@ async fn handle_weixin_login(state: &AppState, query: &str) -> Response<Full<Byt
     }
 
     if is_valid_qr_state(state_param) {
-        return handle_qr_login_jump(state, code, state_param).await;
+        return handle_qr_login_jump(state, snap, code, state_param).await;
     }
 
     if code.is_empty() {
@@ -399,7 +475,11 @@ async fn handle_weixin_login(state: &AppState, query: &str) -> Response<Full<Byt
     };
 
     let target_url = target_dto.target_url.unwrap_or_default();
-    let user_token = match state.weixin.get_user_access_token(code).await {
+    let user_token = match state
+        .weixin
+        .get_user_access_token(&snap.system.weixin_appid, &snap.system.weixin_secret, code)
+        .await
+    {
         Ok(v) => v,
         Err(e) => {
             error!("换取用户 access_token 失败 state={state_param}: {e}");
@@ -433,6 +513,7 @@ async fn handle_weixin_login(state: &AppState, query: &str) -> Response<Full<Byt
 
 async fn handle_qr_login_jump(
     state: &AppState,
+    snap: &RuntimeSnapshot,
     code: &str,
     state_param: &str,
 ) -> Response<Full<Bytes>> {
@@ -442,7 +523,11 @@ async fn handle_qr_login_jump(
             error!("查询扫码会话失败 state={state_param}: {e}");
             return html_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                render_result_page(false, "登录异常", "服务端处理微信登录回调失败，请稍后重试。"),
+                render_result_page(
+                    false,
+                    "登录异常",
+                    "服务端处理微信登录回调失败，请稍后重试。",
+                ),
             );
         }
     };
@@ -485,20 +570,27 @@ async fn handle_qr_login_jump(
     if code.is_empty() {
         let redirect_uri = format!(
             "{}{WECHAT_LOGIN_PATH}",
-            state.config.web.security.hostname.trim_end_matches('/')
+            snap.system.hostname.trim_end_matches('/')
         );
-        let auth_url =
-            build_authorize_url(&state.config.weixin.appid, &redirect_uri, state_param);
+        let auth_url = build_authorize_url(&snap.system.weixin_appid, &redirect_uri, state_param);
         return redirect_response(&auth_url);
     }
 
-    let user_token = match state.weixin.get_user_access_token(code).await {
+    let user_token = match state
+        .weixin
+        .get_user_access_token(&snap.system.weixin_appid, &snap.system.weixin_secret, code)
+        .await
+    {
         Ok(v) => v,
         Err(e) => {
             error!("扫码登录换取用户 access_token 失败 state={state_param}: {e}");
             return html_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                render_result_page(false, "登录异常", "服务端处理微信登录回调失败，请稍后重试。"),
+                render_result_page(
+                    false,
+                    "登录异常",
+                    "服务端处理微信登录回调失败，请稍后重试。",
+                ),
             );
         }
     };
@@ -522,7 +614,7 @@ async fn handle_qr_login_jump(
             state_param,
             &open_id,
             &confirm_token,
-            state.config.weixin.qr_confirm_min_seconds,
+            snap.system.qr_confirm_min_seconds,
         )
         .await
     {
@@ -531,7 +623,11 @@ async fn handle_qr_login_jump(
             error!("标记扫码待确认状态失败 state={state_param}: {e}");
             return html_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                render_result_page(false, "登录异常", "服务端处理微信登录回调失败，请稍后重试。"),
+                render_result_page(
+                    false,
+                    "登录异常",
+                    "服务端处理微信登录回调失败，请稍后重试。",
+                ),
             );
         }
     };
@@ -593,7 +689,11 @@ async fn handle_qr_login_jump(
     }
 }
 
-async fn handle_weixin_confirm(state: &AppState, body: &Bytes) -> Response<Full<Bytes>> {
+async fn handle_weixin_confirm(
+    state: &AppState,
+    snap: &RuntimeSnapshot,
+    body: &Bytes,
+) -> Response<Full<Bytes>> {
     let params: HashMap<String, String> = url::form_urlencoded::parse(body)
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
@@ -619,7 +719,7 @@ async fn handle_weixin_confirm(state: &AppState, body: &Bytes) -> Response<Full<
         .unwrap_or(DEFAULT_APP_NAME);
 
     if action.eq_ignore_ascii_case("cancel") {
-        let cancel_keep = state.config.weixin.qr_completed_keep_seconds.min(60);
+        let cancel_keep = snap.system.qr_completed_keep_seconds.min(60);
         match state
             .store
             .cancel_qr_scanned(state_param, confirm_token, cancel_keep)
@@ -654,7 +754,7 @@ async fn handle_weixin_confirm(state: &AppState, body: &Bytes) -> Response<Full<
         .confirm_qr_scanned(
             state_param,
             confirm_token,
-            state.config.weixin.qr_completed_keep_seconds,
+            snap.system.qr_completed_keep_seconds,
         )
         .await
     {
@@ -672,7 +772,12 @@ async fn handle_weixin_confirm(state: &AppState, body: &Bytes) -> Response<Full<
         Ok(open_id) if !open_id.is_empty() => {
             let _ = state
                 .store
-                .put_user_id(state_param, &OpenIdDto { open_id: open_id.clone() })
+                .put_user_id(
+                    state_param,
+                    &OpenIdDto {
+                        open_id: open_id.clone(),
+                    },
+                )
                 .await;
             info!("微信扫码用户已确认授权登录 state={state_param}, openId={open_id}, appName={app_name}");
             html_response(
@@ -697,6 +802,7 @@ async fn handle_weixin_confirm(state: &AppState, body: &Bytes) -> Response<Full<
 
 async fn handle_weixin_callback(
     state: &AppState,
+    snap: &RuntimeSnapshot,
     method: Method,
     query: &str,
     body: &Bytes,
@@ -706,7 +812,7 @@ async fn handle_weixin_callback(
     let ts = params.get("timestamp").map(String::as_str);
     let nonce = params.get("nonce").map(String::as_str);
 
-    if !verify_weixin_callback_signature(&state.config.weixin.token, sig, ts, nonce) {
+    if !verify_weixin_callback_signature(&snap.system.weixin_token, sig, ts, nonce) {
         warn!("微信回调签名校验失败");
         return plain_response(StatusCode::FORBIDDEN, "Forbidden");
     }
@@ -731,7 +837,10 @@ async fn handle_weixin_callback(
 
     let event = message.get("Event").map(String::as_str).unwrap_or("");
     let event_key = message.get("EventKey").map(String::as_str).unwrap_or("");
-    let from_user = message.get("FromUserName").map(String::as_str).unwrap_or("");
+    let from_user = message
+        .get("FromUserName")
+        .map(String::as_str)
+        .unwrap_or("");
     let to_user = message.get("ToUserName").map(String::as_str).unwrap_or("");
 
     let scene_str = if event.eq_ignore_ascii_case("SCAN") {
@@ -748,11 +857,7 @@ async fn handle_weixin_callback(
 
     match state
         .store
-        .complete_qr_if_pending(
-            scene_str,
-            from_user,
-            state.config.weixin.qr_completed_keep_seconds,
-        )
+        .complete_qr_if_pending(scene_str, from_user, snap.system.qr_completed_keep_seconds)
         .await
     {
         Ok(1) => {
@@ -773,13 +878,9 @@ async fn handle_weixin_callback(
         _ => return plain_response(StatusCode::OK, "success"),
     }
 
-    if !state.config.weixin.qr_login_reply.trim().is_empty() && !to_user.trim().is_empty() {
-        let reply_xml = build_text_reply_xml(
-            from_user,
-            to_user,
-            now_secs(),
-            &state.config.weixin.qr_login_reply,
-        );
+    if !snap.system.qr_login_reply.trim().is_empty() && !to_user.trim().is_empty() {
+        let reply_xml =
+            build_text_reply_xml(from_user, to_user, now_secs(), &snap.system.qr_login_reply);
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
@@ -834,23 +935,25 @@ fn is_valid_confirm_token(s: &str) -> bool {
     s.len() == CONFIRM_TOKEN_LEN && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-fn resolve_app_name(client: &ClientConfig) -> &str {
-    if let Some(name) = client.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        return name;
+fn resolve_app_name(client: &RuntimeClient) -> &str {
+    let trimmed = client.name.trim();
+    if !trimmed.is_empty() {
+        return trimmed;
     }
-    if !client.secret_id.trim().is_empty() {
-        return client.secret_id.trim();
+    let id = client.secret_id.trim();
+    if !id.is_empty() {
+        return id;
     }
     DEFAULT_APP_NAME
 }
 
-fn resolve_app_description(client: &ClientConfig) -> &str {
-    client
-        .description
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_APP_DESCRIPTION)
+fn resolve_app_description(client: &RuntimeClient) -> &str {
+    let trimmed = client.description.trim();
+    if trimmed.is_empty() {
+        DEFAULT_APP_DESCRIPTION
+    } else {
+        trimmed
+    }
 }
 
 fn non_empty_or<'a>(s: &'a str, fallback: &'a str) -> &'a str {
@@ -890,21 +993,36 @@ fn redirect_response(location: &str) -> Response<Full<Bytes>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{RedisConfig, ServerConfig, WebConfig, WebSecurityConfig, WeixinConfig};
+    use crate::config::{
+        AppConfig, ClientConfig, RedisConfig, ServerConfig, SpringConfig, WebConfig,
+        WebSecurityConfig, WeixinConfig,
+    };
     use crate::crypto::generate_bearer_sign;
     use crate::models::{WeixinJsTicketDto, WeixinUserAccessTokenDto};
     use crate::redis_client::{now_millis, BoxFuture, InMemoryStateStore};
+    use crate::sync::SnapshotManager;
+    use client_core::envelope::{
+        client_secret_aad, encrypt_envelope, generate_keypair, KeyRing, SYSTEM_WEIXIN_SECRET_AAD,
+    };
+    use client_core::models::{
+        AuditContext, ClientStatus, CreateClientInput, UpdateSystemConfigInput,
+    };
+    use client_core::repo::{AdminRepo, AuthReadRepo, InMemoryRepo};
     use std::sync::Mutex;
 
     struct StubWeixinClient {
         next_openid: Mutex<String>,
+        seen_appids: Mutex<Vec<String>>,
     }
 
     impl WeixinClient for StubWeixinClient {
         fn get_user_access_token<'a>(
             &'a self,
+            appid: &'a str,
+            _secret: &'a str,
             _code: &'a str,
         ) -> BoxFuture<'a, anyhow::Result<WeixinUserAccessTokenDto>> {
+            self.seen_appids.lock().unwrap().push(appid.to_string());
             let oid = self.next_openid.lock().unwrap().clone();
             Box::pin(async move {
                 Ok(WeixinUserAccessTokenDto {
@@ -919,7 +1037,12 @@ mod tests {
             })
         }
 
-        fn get_server_access_token(&self) -> BoxFuture<'_, anyhow::Result<WeixinAccessTokenDto>> {
+        fn get_server_access_token<'a>(
+            &'a self,
+            appid: &'a str,
+            _secret: &'a str,
+        ) -> BoxFuture<'a, anyhow::Result<WeixinAccessTokenDto>> {
+            self.seen_appids.lock().unwrap().push(appid.to_string());
             Box::pin(async move {
                 Ok(WeixinAccessTokenDto {
                     _born: now_millis(),
@@ -949,7 +1072,7 @@ mod tests {
 
     fn test_state() -> (Arc<AppState>, Arc<StubWeixinClient>) {
         let cfg = AppConfig {
-            spring: crate::config::SpringConfig {
+            spring: SpringConfig {
                 redis: RedisConfig::default(),
             },
             server: ServerConfig::default(),
@@ -984,10 +1107,12 @@ mod tests {
         };
         let wx = Arc::new(StubWeixinClient {
             next_openid: Mutex::new("oDemoUser001".to_string()),
+            seen_appids: Mutex::new(Vec::new()),
         });
         let store = Arc::new(InMemoryStateStore::new());
+        let snapshot = Arc::new(ArcSwap::from_pointee(cfg.to_runtime_snapshot()));
         let state = Arc::new(AppState {
-            config: cfg,
+            snapshot,
             store,
             weixin: wx.clone(),
         });
@@ -1019,6 +1144,17 @@ mod tests {
     #[tokio::test]
     async fn test_least_privilege_routing_and_auth() {
         let (state, _) = test_state();
+
+        // /healthz -> 200
+        let r = handle_buffered_request(
+            state.clone(),
+            Method::GET,
+            &"/healthz".parse().unwrap(),
+            &HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK);
 
         // Unknown path -> 403
         let r = handle_buffered_request(
@@ -1098,7 +1234,10 @@ mod tests {
         assert_eq!(create_resp.status(), StatusCode::OK);
         let create_json = read_json(create_resp).await;
         assert_eq!(create_json["errno"], 0);
-        let request_id = create_json["data"]["requestId"].as_str().unwrap().to_string();
+        let request_id = create_json["data"]["requestId"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert!(is_valid_qr_state(&request_id));
         assert!(create_json["data"]["qrUrl"]
             .as_str()
@@ -1236,7 +1375,10 @@ mod tests {
             .await,
         )
         .await;
-        let req_id = create_json["data"]["requestId"].as_str().unwrap().to_string();
+        let req_id = create_json["data"]["requestId"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let confirm_html = read_text(
             handle_buffered_request(
                 state.clone(),
@@ -1340,5 +1482,135 @@ mod tests {
         assert_eq!(js_json["errno"], 0);
         assert_eq!(js_json["data"]["appId"], "wx0000000000000000");
         assert!(!js_json["data"]["signature"].as_str().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_snapshot_reload_system_config_and_scopes() {
+        let (pub_k, priv_k) = generate_keypair("k1").unwrap();
+        let keyring = Arc::new(KeyRing::from_single(priv_k));
+        let repo = Arc::new(InMemoryRepo::new());
+        let store = Arc::new(InMemoryStateStore::new());
+        let wx = Arc::new(StubWeixinClient {
+            next_openid: Mutex::new("oDynUser".to_string()),
+            seen_appids: Mutex::new(Vec::new()),
+        });
+
+        let mgr = SnapshotManager::initial_load(
+            repo.clone() as Arc<dyn AuthReadRepo>,
+            keyring,
+            store.clone(),
+            "auth-test-1".to_string(),
+        )
+        .await
+        .unwrap();
+
+        let state = Arc::new(AppState {
+            snapshot: mgr.snapshot.clone(),
+            store: store.clone(),
+            weixin: wx.clone(),
+        });
+
+        let audit = AuditContext {
+            actor: "admin".to_string(),
+            actor_ip: "127.0.0.1".to_string(),
+            reason: "dynamic test".to_string(),
+        };
+
+        // Create client limited to "qrcode" scope
+        let env1 =
+            encrypt_envelope(&pub_k, &client_secret_aad("ak_dyn1"), b"sk_dyn_key_1_value").unwrap();
+        repo.create_client(
+            CreateClientInput {
+                secret_id: "ak_dyn1".to_string(),
+                name: "动态应用".to_string(),
+                description: "动态加载".to_string(),
+                scopes: "qrcode".to_string(),
+            },
+            env1,
+            &audit,
+        )
+        .await
+        .unwrap();
+        mgr.reload_snapshot().await.unwrap();
+
+        // Initially system_config is unconfigured -> 503 errno -503
+        let r = read_json(
+            handle_buffered_request(
+                state.clone(),
+                Method::POST,
+                &"/api/request/qrcode".parse().unwrap(),
+                &auth_headers("ak_dyn1", "sk_dyn_key_1_value"),
+                Bytes::from_static(b"{}"),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(r["errno"], -503);
+
+        // Configure system_config via admin repo & reload
+        let wx_sec_env =
+            encrypt_envelope(&pub_k, SYSTEM_WEIXIN_SECRET_AAD, b"wx_dyn_secret").unwrap();
+        repo.update_system_config(
+            UpdateSystemConfigInput {
+                hostname: "https://dyn.example.com".to_string(),
+                weixin_appid: "wx_dyn_appid_1".to_string(),
+                new_secret_envelope: Some(wx_sec_env),
+                new_token_envelope: None,
+                clear_weixin_token: false,
+                qr_expire_seconds: 300,
+                qr_confirm_min_seconds: 120,
+                qr_completed_keep_seconds: 300,
+                qr_login_reply: "ok".to_string(),
+                expected_row_version: Some(1),
+            },
+            &audit,
+        )
+        .await
+        .unwrap();
+        mgr.reload_snapshot().await.unwrap();
+
+        // qrcode works now with dynamic appid
+        let ok_qr = read_json(
+            handle_buffered_request(
+                state.clone(),
+                Method::POST,
+                &"/api/request/qrcode".parse().unwrap(),
+                &auth_headers("ak_dyn1", "sk_dyn_key_1_value"),
+                Bytes::from_static(b"{}"),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(ok_qr["errno"], 0);
+        assert!(ok_qr["data"]["qrUrl"]
+            .as_str()
+            .unwrap()
+            .contains("wx_dyn_appid_1"));
+
+        // Missing jsconfig scope -> 403 Forbidden
+        let no_scope = handle_buffered_request(
+            state.clone(),
+            Method::POST,
+            &"/api/request/jsconfig".parse().unwrap(),
+            &auth_headers("ak_dyn1", "sk_dyn_key_1_value"),
+            Bytes::from_static(br#"{"targetUrl":"https://app.example.com/a"}"#),
+        )
+        .await;
+        assert_eq!(no_scope.status(), StatusCode::FORBIDDEN);
+
+        // Disable client -> reload -> 401 Unauthorized
+        repo.set_client_status("ak_dyn1", ClientStatus::DISABLED, None, &audit)
+            .await
+            .unwrap();
+        mgr.reload_snapshot().await.unwrap();
+        let disabled = handle_buffered_request(
+            state,
+            Method::POST,
+            &"/api/request/qrcode".parse().unwrap(),
+            &auth_headers("ak_dyn1", "sk_dyn_key_1_value"),
+            Bytes::from_static(b"{}"),
+        )
+        .await;
+        assert_eq!(disabled.status(), StatusCode::UNAUTHORIZED);
     }
 }

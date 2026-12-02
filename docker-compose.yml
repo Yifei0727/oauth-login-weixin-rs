@@ -1,24 +1,18 @@
-# 部署拓扑
+# 架构说明：认证服务与管理服务分离，共享底层数据底座（Redis + PostgreSQL）
 #
-#   接入方后端 / 手机微信 --HTTPS--> 反向代理 --> auth  (127.0.0.1:${AUTH_PORT})
-#   运维人员 --SSH 隧道(OTP)------------------> admin (127.0.0.1:${ADMIN_PORT})
+#   接入方后端 / 手机微信 --HTTPS--> 反向代理 --> auth  (127.0.0.1:${AUTH_PORT:-8080})
+#   管理员浏览器 / 运维   --内网/SSH隧道------> admin (127.0.0.1:${ADMIN_PORT:-9090})
 #
-#   auth  --> redis     扫码会话、跳转缓存
-#   auth  --> postgres  接入方数据，只读账号                  [阶段 2 起]
-#   admin --> postgres  接入方增删改、审计日志，读写账号      [阶段 3 起]
+#   auth  --> redis      扫码会话、跳转缓存、微信 access_token / jsapi_ticket
+#   auth  --> postgres   只读账号 weixin_auth_ro（LISTEN config_changed + 15s 轮询，内存 ArcSwap 快照）
+#   admin --> postgres   读写账号 weixin_admin_rw（公众号配置、业务接入 CRUD、只追加哈希链审计日志）
 #
-#   - admin 不连接 redis，也不需要微信 AppSecret。
-#   - auth 与 admin 之间没有直接调用；admin 提交变更时在同一事务内 NOTIFY，
-#     auth 通过 LISTEN 收到后刷新内存中的接入方快照，另有版本号轮询兜底。
-#   - redis / postgres 只在内部网络 backend 中，不对宿主机或公网暴露端口。
-#
-# 使用方式
-#   cp .env.example .env
-#   mkdir -p config secrets
-#   cp application.example.yml config/application.yml
-#   printf '%s' '<微信 AppSecret>' > secrets/weixin_secret
-#   docker compose up -d                    # 当前可用：auth + redis
-#   docker compose --profile admin up -d    # 管理服务完成后：增加 postgres + admin
+# 安全与联动：
+#   - admin 不连接 redis，不直接出公网；
+#   - 公众号 AppSecret 与接入方 secretKey 使用 X25519 + HKDF-SHA256 + AES-256-GCM 信封加密：
+#     admin 仅持有公钥用于加密，只有 auth 持有私钥在内存解密；
+#   - admin 每次变更在同一个 PostgreSQL 事务内递增值班版本号、写审计日志并发出 NOTIFY config_changed，
+#     所有在线 auth 实例在秒级完成内存快照原子刷新与凭证缓存驱逐。
 
 name: weixin-oauth
 
@@ -26,26 +20,22 @@ services:
   auth:
     build:
       context: .
-      dockerfile: Dockerfile
-    image: oauth-login-weixin-rs:1.0.0
+      dockerfile: deploy/auth.Dockerfile
+    image: ghcr.io/yifei0727/oauth-login-weixin-auth:${IMAGE_TAG:-latest}
     restart: unless-stopped
     environment:
-      APP_CONFIG: /app/config/application.yml
-      RUST_LOG: info
-      WEB_SECURITY_HOSTNAME: ${PUBLIC_BASE_URL:?请在 .env 中设置 PUBLIC_BASE_URL}
-      WEIXIN_APPID: ${WEIXIN_APPID:?请在 .env 中设置 WEIXIN_APPID}
-      WEIXIN_SECRET_FILE: /run/secrets/weixin_secret
-      WEIXIN_TOKEN: ${WEIXIN_TOKEN:-}
+      RUST_LOG: ${RUST_LOG:-info}
+      SERVER_ADDRESS: "0.0.0.0"
+      SERVER_PORT: "8080"
       REDIS_HOST: redis
       REDIS_PORT: "6379"
       REDIS_PASSWORD: ${REDIS_PASSWORD:?请在 .env 中设置 REDIS_PASSWORD}
-      # 阶段 2 起：从 PostgreSQL 只读加载接入方
-      # DATABASE_URL_FILE: /run/secrets/auth_database_url
-      # CLIENT_KEY_PRIVATE_FILE: /run/secrets/auth_x25519_private
+      DATABASE_URL_FILE: /run/secrets/auth_database_url
+      CLIENT_KEY_PRIVATE_FILE: /run/secrets/auth_x25519_private
+      AUTH_INSTANCE_ID: ${AUTH_INSTANCE_ID:-auth-node-1}
     secrets:
-      - weixin_secret
-    volumes:
-      - ./config/application.yml:/app/config/application.yml:ro
+      - auth_database_url
+      - auth_x25519_private
     ports:
       - "127.0.0.1:${AUTH_PORT:-8080}:8080"
     networks:
@@ -53,6 +43,40 @@ services:
       - egress   # 访问 api.weixin.qq.com
     depends_on:
       redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  admin:
+    build:
+      context: .
+      dockerfile: deploy/admin.Dockerfile
+    image: ghcr.io/yifei0727/oauth-login-weixin-admin:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      ADMIN_ADDRESS: "0.0.0.0"
+      ADMIN_PORT: "9090"
+      DATABASE_URL_FILE: /run/secrets/admin_database_url
+      CLIENT_KEY_PUBLIC_FILE: /run/secrets/auth_x25519_public
+      ADMIN_BOOTSTRAP_USERNAME: ${ADMIN_BOOTSTRAP_USERNAME:-admin}
+      ADMIN_BOOTSTRAP_PASSWORD_FILE: /run/secrets/admin_bootstrap_password
+      ADMIN_COOKIE_SECURE: ${ADMIN_COOKIE_SECURE:-false}
+    secrets:
+      - admin_database_url
+      - auth_x25519_public
+      - admin_bootstrap_password
+    ports:
+      - "127.0.0.1:${ADMIN_PORT:-9090}:9090"
+    networks:
+      - backend   # 仅内网，不访问公网
+    depends_on:
+      postgres:
         condition: service_healthy
     read_only: true
     cap_drop:
@@ -84,12 +108,7 @@ services:
     security_opt:
       - no-new-privileges:true
 
-  # ---------------------------------------------------------------
-  # 以下服务属于“管理服务”阶段，使用 --profile admin 启用（尚未实现）
-  # ---------------------------------------------------------------
-
   postgres:
-    profiles: ["admin"]
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
@@ -98,10 +117,12 @@ services:
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres_owner_password
     secrets:
       - postgres_owner_password
+      - postgres_auth_password
+      - postgres_admin_password
     volumes:
       - pg-data:/var/lib/postgresql/data
-      # 阶段 1 提供：建表迁移与 weixin_auth_ro / weixin_admin_rw 账号初始化
-      # - ./deploy/postgres/init:/docker-entrypoint-initdb.d:ro
+      - ./migrations/0001_init.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./deploy/postgres/init/02-roles.sh:/docker-entrypoint-initdb.d/02-roles.sh:ro
     networks:
       - backend
     healthcheck:
@@ -109,33 +130,6 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
-    security_opt:
-      - no-new-privileges:true
-
-  admin:
-    profiles: ["admin"]
-    build:
-      context: .
-      dockerfile: deploy/admin.Dockerfile   # 阶段 3 提供
-    image: oauth-login-weixin-admin:1.0.0
-    restart: unless-stopped
-    environment:
-      RUST_LOG: info
-      DATABASE_URL_FILE: /run/secrets/admin_database_url
-      CLIENT_KEY_PUBLIC_FILE: /run/secrets/auth_x25519_public
-    secrets:
-      - admin_database_url
-      - auth_x25519_public
-    ports:
-      - "127.0.0.1:${ADMIN_PORT:-9090}:9090"
-    networks:
-      - backend   # 只在内部网络，不访问外网
-    depends_on:
-      postgres:
-        condition: service_healthy
-    read_only: true
-    cap_drop:
-      - ALL
     security_opt:
       - no-new-privileges:true
 
@@ -149,11 +143,19 @@ volumes:
   pg-data: {}
 
 secrets:
-  weixin_secret:
-    file: ./secrets/weixin_secret
   postgres_owner_password:
     file: ./secrets/postgres_owner_password
+  postgres_auth_password:
+    file: ./secrets/postgres_auth_password
+  postgres_admin_password:
+    file: ./secrets/postgres_admin_password
+  auth_database_url:
+    file: ./secrets/auth_database_url
   admin_database_url:
     file: ./secrets/admin_database_url
+  auth_x25519_private:
+    file: ./secrets/auth_x25519_private
   auth_x25519_public:
     file: ./secrets/auth_x25519_public
+  admin_bootstrap_password:
+    file: ./secrets/admin_bootstrap_password

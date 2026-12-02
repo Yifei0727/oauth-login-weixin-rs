@@ -10,10 +10,16 @@ use std::time::Duration;
 pub trait WeixinClient: Send + Sync {
     fn get_user_access_token<'a>(
         &'a self,
+        appid: &'a str,
+        secret: &'a str,
         code: &'a str,
     ) -> BoxFuture<'a, Result<WeixinUserAccessTokenDto>>;
 
-    fn get_server_access_token(&self) -> BoxFuture<'_, Result<WeixinAccessTokenDto>>;
+    fn get_server_access_token<'a>(
+        &'a self,
+        appid: &'a str,
+        secret: &'a str,
+    ) -> BoxFuture<'a, Result<WeixinAccessTokenDto>>;
 
     fn get_js_ticket<'a>(
         &'a self,
@@ -23,30 +29,30 @@ pub trait WeixinClient: Send + Sync {
 
 pub struct HttpWeixinClient {
     http: Client,
-    appid: String,
-    secret: String,
 }
 
 impl HttpWeixinClient {
-    pub fn new(appid: String, secret: String) -> Result<Self> {
+    pub fn new() -> Result<Self> {
         let http = Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
             .context("failed to build reqwest client")?;
-        Ok(Self { http, appid, secret })
+        Ok(Self { http })
     }
 }
 
 impl WeixinClient for HttpWeixinClient {
     fn get_user_access_token<'a>(
         &'a self,
+        appid: &'a str,
+        secret: &'a str,
         code: &'a str,
     ) -> BoxFuture<'a, Result<WeixinUserAccessTokenDto>> {
         Box::pin(async move {
             let url = format!(
                 "https://api.weixin.qq.com/sns/oauth2/access_token?appid={}&secret={}&code={}&scope=snsapi_base&grant_type=authorization_code",
-                urlencoding::encode(&self.appid),
-                urlencoding::encode(&self.secret),
+                urlencoding::encode(appid),
+                urlencoding::encode(secret),
                 urlencoding::encode(code),
             );
             let resp = self.http.get(&url).send().await?.error_for_status()?;
@@ -55,12 +61,16 @@ impl WeixinClient for HttpWeixinClient {
         })
     }
 
-    fn get_server_access_token(&self) -> BoxFuture<'_, Result<WeixinAccessTokenDto>> {
+    fn get_server_access_token<'a>(
+        &'a self,
+        appid: &'a str,
+        secret: &'a str,
+    ) -> BoxFuture<'a, Result<WeixinAccessTokenDto>> {
         Box::pin(async move {
             let url = format!(
                 "https://api.weixin.qq.com/cgi-bin/token?grant_type=client_credential&appid={}&secret={}",
-                urlencoding::encode(&self.appid),
-                urlencoding::encode(&self.secret),
+                urlencoding::encode(appid),
+                urlencoding::encode(secret),
             );
             let resp = self.http.get(&url).send().await?.error_for_status()?;
             let mut dto: WeixinAccessTokenDto = resp.json().await?;
@@ -202,7 +212,10 @@ mod tests {
 
         let map = parse_xml_to_map(xml).unwrap();
         assert_eq!(map.get("ToUserName").map(String::as_str), Some("gh_test"));
-        assert_eq!(map.get("FromUserName").map(String::as_str), Some("oUserOpenId123"));
+        assert_eq!(
+            map.get("FromUserName").map(String::as_str),
+            Some("oUserOpenId123")
+        );
         assert_eq!(map.get("MsgType").map(String::as_str), Some("event"));
         assert_eq!(map.get("Event").map(String::as_str), Some("SCAN"));
     }

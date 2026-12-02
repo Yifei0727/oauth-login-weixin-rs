@@ -102,7 +102,11 @@ end
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub trait StateStore: Send + Sync {
-    fn put_target_url<'a>(&'a self, state: &'a str, dto: &'a RedirectDto) -> BoxFuture<'a, Result<()>>;
+    fn put_target_url<'a>(
+        &'a self,
+        state: &'a str,
+        dto: &'a RedirectDto,
+    ) -> BoxFuture<'a, Result<()>>;
     fn get_target_url<'a>(&'a self, state: &'a str) -> BoxFuture<'a, Result<Option<RedirectDto>>>;
     fn remove_target_url<'a>(&'a self, state: &'a str) -> BoxFuture<'a, Result<()>>;
 
@@ -110,7 +114,10 @@ pub trait StateStore: Send + Sync {
     fn get_user_id<'a>(&'a self, state: &'a str) -> BoxFuture<'a, Result<Option<OpenIdDto>>>;
 
     fn get_server_access_token(&self) -> BoxFuture<'_, Result<Option<WeixinAccessTokenDto>>>;
-    fn put_server_access_token<'a>(&'a self, dto: &'a WeixinAccessTokenDto) -> BoxFuture<'a, Result<()>>;
+    fn put_server_access_token<'a>(
+        &'a self,
+        dto: &'a WeixinAccessTokenDto,
+    ) -> BoxFuture<'a, Result<()>>;
     fn evict_server_access_token(&self) -> BoxFuture<'_, Result<()>>;
 
     fn get_js_ticket(&self) -> BoxFuture<'_, Result<Option<WeixinJsTicketDto>>>;
@@ -165,7 +172,9 @@ pub enum RespValue {
 impl RespValue {
     pub fn as_opt_string(&self) -> Result<Option<String>> {
         match self {
-            RespValue::BulkString(Some(bytes)) => Ok(Some(String::from_utf8_lossy(bytes).into_owned())),
+            RespValue::BulkString(Some(bytes)) => {
+                Ok(Some(String::from_utf8_lossy(bytes).into_owned()))
+            }
             RespValue::BulkString(None) => Ok(None),
             RespValue::SimpleString(s) => Ok(Some(s.clone())),
             RespValue::Error(e) => bail!("redis error: {e}"),
@@ -332,11 +341,22 @@ impl RedisStateStore {
         }
     }
 
-    async fn set_json<T: serde::Serialize>(&self, key: &str, value: &T, ttl_secs: u64) -> Result<()> {
+    async fn set_json<T: serde::Serialize>(
+        &self,
+        key: &str,
+        value: &T,
+        ttl_secs: u64,
+    ) -> Result<()> {
         let json = serde_json::to_string(value)?;
         let ttl = ttl_secs.to_string();
         let resp = self
-            .exec(&[b"SET", key.as_bytes(), json.as_bytes(), b"EX", ttl.as_bytes()])
+            .exec(&[
+                b"SET",
+                key.as_bytes(),
+                json.as_bytes(),
+                b"EX",
+                ttl.as_bytes(),
+            ])
             .await?;
         if let RespValue::Error(e) = resp {
             bail!("redis SET failed: {e}");
@@ -354,7 +374,11 @@ impl RedisStateStore {
 }
 
 impl StateStore for RedisStateStore {
-    fn put_target_url<'a>(&'a self, state: &'a str, dto: &'a RedirectDto) -> BoxFuture<'a, Result<()>> {
+    fn put_target_url<'a>(
+        &'a self,
+        state: &'a str,
+        dto: &'a RedirectDto,
+    ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let key = format!("{DOMAIN_JUMP_URL_PREFIX}{state}");
             self.set_json(&key, dto, 300).await
@@ -393,7 +417,10 @@ impl StateStore for RedisStateStore {
         Box::pin(async move { self.get_json(ACCESS_TOKEN_KEY).await })
     }
 
-    fn put_server_access_token<'a>(&'a self, dto: &'a WeixinAccessTokenDto) -> BoxFuture<'a, Result<()>> {
+    fn put_server_access_token<'a>(
+        &'a self,
+        dto: &'a WeixinAccessTokenDto,
+    ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move { self.set_json(ACCESS_TOKEN_KEY, dto, 7200).await })
     }
 
@@ -457,11 +484,17 @@ impl StateStore for RedisStateStore {
     fn get_qr_session<'a>(&'a self, request_id: &'a str) -> BoxFuture<'a, Result<QrLoginSession>> {
         Box::pin(async move {
             let key = format!("{QR_LOGIN_STATE_PREFIX}{request_id}");
-            let entries = self.exec(&[b"HGETALL", key.as_bytes()]).await?.as_hash_map()?;
+            let entries = self
+                .exec(&[b"HGETALL", key.as_bytes()])
+                .await?
+                .as_hash_map()?;
             if entries.is_empty() {
                 return Ok(expired_session());
             }
-            let Some(status) = entries.get("status").and_then(|s| QrLoginStatus::from_str_opt(s)) else {
+            let Some(status) = entries
+                .get("status")
+                .and_then(|s| QrLoginStatus::from_str_opt(s))
+            else {
                 return Ok(expired_session());
             };
             Ok(QrLoginSession {
@@ -628,7 +661,11 @@ impl InMemoryStateStore {
 }
 
 impl StateStore for InMemoryStateStore {
-    fn put_target_url<'a>(&'a self, state: &'a str, dto: &'a RedirectDto) -> BoxFuture<'a, Result<()>> {
+    fn put_target_url<'a>(
+        &'a self,
+        state: &'a str,
+        dto: &'a RedirectDto,
+    ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let mut guard = self.inner.lock().await;
             guard.target_urls.insert(state.to_string(), dto.clone());
@@ -673,7 +710,10 @@ impl StateStore for InMemoryStateStore {
         })
     }
 
-    fn put_server_access_token<'a>(&'a self, dto: &'a WeixinAccessTokenDto) -> BoxFuture<'a, Result<()>> {
+    fn put_server_access_token<'a>(
+        &'a self,
+        dto: &'a WeixinAccessTokenDto,
+    ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let mut guard = self.inner.lock().await;
             guard.access_token = Some(dto.clone());
@@ -803,7 +843,9 @@ impl StateStore for InMemoryStateStore {
             let Some(rec) = guard.qr_sessions.get_mut(request_id) else {
                 return Ok(String::new());
             };
-            if rec.status == QrLoginStatus::SCANNED && rec.confirm_token.as_deref() == Some(confirm_token) {
+            if rec.status == QrLoginStatus::SCANNED
+                && rec.confirm_token.as_deref() == Some(confirm_token)
+            {
                 let Some(open_id) = rec.pending_open_id.take() else {
                     return Ok(String::new());
                 };
@@ -830,7 +872,9 @@ impl StateStore for InMemoryStateStore {
             let Some(rec) = guard.qr_sessions.get_mut(request_id) else {
                 return Ok(0);
             };
-            if rec.status == QrLoginStatus::SCANNED && rec.confirm_token.as_deref() == Some(confirm_token) {
+            if rec.status == QrLoginStatus::SCANNED
+                && rec.confirm_token.as_deref() == Some(confirm_token)
+            {
                 rec.status = QrLoginStatus::CANCELLED;
                 rec.pending_open_id = None;
                 rec.confirm_token = None;

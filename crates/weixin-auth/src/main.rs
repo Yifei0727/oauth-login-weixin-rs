@@ -1,16 +1,21 @@
 use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
+use client_core::pg_repo::PgAuthRepo;
+use client_core::repo::AuthReadRepo;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use oauth_login_weixin_rs::config::AppConfig;
-use oauth_login_weixin_rs::redis_client::RedisStateStore;
-use oauth_login_weixin_rs::server::{handle_request, AppState};
-use oauth_login_weixin_rs::weixin::HttpWeixinClient;
+use sqlx::postgres::PgPoolOptions;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
+use weixin_auth::config::{AppConfig, AuthSourceMode};
+use weixin_auth::redis_client::RedisStateStore;
+use weixin_auth::server::{handle_request, AppState};
+use weixin_auth::sync::SnapshotManager;
+use weixin_auth::weixin::HttpWeixinClient;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -20,25 +25,51 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let config = AppConfig::load()?;
-    let addr: SocketAddr = format!("{}:{}", config.server.address, config.server.port)
+    let loaded = AppConfig::load_with_mode()?;
+    let addr: SocketAddr = format!("{}:{}", loaded.base.server.address, loaded.base.server.port)
         .parse()
         .context("invalid server listen address")?;
 
-    let store = Arc::new(RedisStateStore::new(config.spring.redis.clone()));
-    let weixin = Arc::new(HttpWeixinClient::new(
-        config.weixin.appid.clone(),
-        config.weixin.secret.clone(),
-    )?);
+    let store = Arc::new(RedisStateStore::new(loaded.base.spring.redis.clone()));
+    let weixin = Arc::new(HttpWeixinClient::new()?);
+
+    let snapshot = match loaded.mode {
+        AuthSourceMode::StaticYaml => {
+            info!(
+                "running in static YAML mode with {} client(s)",
+                loaded.base.web.clients.len()
+            );
+            Arc::new(ArcSwap::from_pointee(loaded.base.to_runtime_snapshot()))
+        }
+        AuthSourceMode::PostgresDb(db) => {
+            let pool = PgPoolOptions::new()
+                .max_connections(5)
+                .connect(&db.database_url)
+                .await
+                .context("failed to connect to PostgreSQL (fail-fast)")?;
+            let repo = Arc::new(PgAuthRepo::new(pool)) as Arc<dyn AuthReadRepo>;
+            let mgr = SnapshotManager::initial_load(
+                repo,
+                Arc::new(db.keyring),
+                store.clone(),
+                db.instance_id,
+            )
+            .await
+            .context("failed to load initial config snapshot from PostgreSQL")?;
+            mgr.clone()
+                .spawn_background_sync(db.database_url.as_str().to_string());
+            mgr.snapshot.clone()
+        }
+    };
 
     let state = Arc::new(AppState {
-        config,
+        snapshot,
         store,
         weixin,
     });
 
     let listener = TcpListener::bind(addr).await?;
-    info!("weixin-web-oauth2-server (rust) listening on http://{addr}");
+    info!("weixin-auth listening on http://{addr}");
 
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
@@ -46,7 +77,7 @@ async fn main() -> Result<()> {
     loop {
         tokio::select! {
             _ = &mut shutdown => {
-                info!("shutdown signal received, stopping server");
+                info!("shutdown signal received, stopping weixin-auth");
                 break;
             }
             accepted = listener.accept() => {
@@ -78,7 +109,9 @@ async fn shutdown_signal() {
     };
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
             sig.recv().await;
         }
     };
